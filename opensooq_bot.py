@@ -804,6 +804,16 @@ def make_excel(inv: dict, today: str) -> tuple[Path, int, int]:
     return path, len(active), sum(1 for r in active if r.get("first_seen") == today)
 
 
+def send_text(message: str, dry: bool) -> None:
+    if dry:
+        print(f"  [DRY] {message}")
+        return
+    try:
+        requests.post(WEBHOOK, json={"username": "صياد السوق المفتوح", "content": message}, timeout=30)
+    except requests.RequestException as e:
+        print(f"  ! ديسكورد: {e}")
+
+
 def send_file(path: Path, message: str, dry: bool) -> bool:
     if dry:
         print(f"  [DRY] ملف: {path} — {message}")
@@ -832,6 +842,20 @@ def send_file(path: Path, message: str, dry: bool) -> bool:
 CRAWL_STATS = {"pages": 0, "cards": 0, "last_html": ""}
 
 
+PAGE_SIZE = 30
+
+
+def result_count(html: str) -> int | None:
+    """العدد الحقيقي للنتائج من عنوان الصفحة، مثل: فلل - قصور للإيجار في بركاء الباطنة (12).
+    مهم: الموقع يكمّل الصفحة بإعلانات مقترحة من أماكن ثانية لما تكون النتائج قليلة."""
+    soup = BeautifulSoup(html, "html.parser")
+    h1 = soup.find("h1")
+    if not h1:
+        return None
+    m = re.search(r"\(\s*([\d,٬]+)\s*\)", h1.get_text(" ", strip=True).replace("\u200f", ""))
+    return int(re.sub(r"[,٬]", "", m.group(1))) if m else None
+
+
 def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | None]], set[int]]:
     """full=True: كل الصفحات (السحب الأول والتحديث اليومي). يرجع الجديد + كل الأرقام التي ظهرت."""
     found: list[tuple[Listing, str, str | None]] = []
@@ -841,6 +865,7 @@ def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | N
         for cat in CATEGORIES:
             label = f"{hood or city} / {cat}"
             prev_ids: set[int] = set()
+            total: int | None = None
             for page in range(1, max_pages + 1):
                 url = search_url(city, hood, cat, page)
                 html = fetch(url)
@@ -851,6 +876,16 @@ def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | N
                 CRAWL_STATS["pages"] += 1
                 CRAWL_STATS["cards"] += len(cards)
                 CRAWL_STATS["last_html"] = html
+                if page == 1:
+                    total = result_count(html)
+                    if total == 0:
+                        print(f"  {label}: لا توجد إعلانات")
+                        break
+                # نأخذ النتائج الحقيقية فقط ونتجاهل "الإعلانات المقترحة"
+                if total is not None:
+                    cards = cards[:max(0, min(PAGE_SIZE, total - (page - 1) * PAGE_SIZE))]
+                else:
+                    cards = cards[:PAGE_SIZE]
                 ids = {c.id for c in cards}
                 if not cards or ids == prev_ids:
                     break
@@ -862,6 +897,9 @@ def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | N
                 found.extend((c, city, hood) for c in new_cards)
                 print(f"  {label} ص{page}: {len(cards)} إعلان، جديد {len(new_cards)}")
                 if not full and not new_cards:
+                    break
+                last_page = (page * PAGE_SIZE >= total) if total is not None else (len(cards) < PAGE_SIZE)
+                if last_page:
                     break
     return found, seen_now
 
@@ -961,8 +999,9 @@ def main() -> int:
     queue = sorted((from_pending(d) for d in st["pending"]), key=lambda t: priority_key(t[0]))
     matched: list[Listing] = []
     done = 0
+    checking_started = time.time()
     for L, city, hood in queue:
-        if time.time() - started > TIME_BUDGET:
+        if time.time() - checking_started > TIME_BUDGET:
             break
         if CHECK_DETAILS:
             enrich_from_details(L)
@@ -1010,6 +1049,8 @@ def main() -> int:
         print(f"إكسل: {path} ({active} إعلان)")
     elif st["backfill_active"]:
         print(f"السحب الأول مستمر — باقي {len(st['pending'])} إعلان للفحص في التشغيلات الجاية")
+        send_text(f"⏳ السحب الأول شغال — مطابق حتى الآن: {len(inv)} إعلان من الملاك • "
+                  f"باقي للفحص: {len(st['pending'])}. ملف الإكسل يوصل لما يخلص.", dry)
 
     if not dry:
         save_state(st)
