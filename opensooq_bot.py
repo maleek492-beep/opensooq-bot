@@ -54,14 +54,9 @@ CATEGORIES = {
     "معارض-للايجار": "تجاري",
     "مخازن-للايجار": "تجاري",
     "فلل-تجارية-للايجار": "تجاري",
-    "مطاعم-وكافيهات-للايجار": "تجاري",
     "طابق-كامل-للايجار": "تجاري",
-    "فنادق-للايجار": "تجاري",
     "مصانع-للايجار": "تجاري",
     "سكن-موظفين-للايجار": "تجاري",
-    "عيادات-للايجار": "تجاري",
-    "مجمعات-للايجار": "تجاري",
-    "سوبرماركت-للايجار": "تجاري",
     # أراضي
     "أراضي-للايجار": "أراضي",
 }
@@ -888,6 +883,9 @@ def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | N
                     cards = cards[:PAGE_SIZE]
                 ids = {c.id for c in cards}
                 if not cards or ids == prev_ids:
+                    break
+                if not any(location_ok(c, city, hood) for c in cards):
+                    print(f"  {label} ص{page}: كلها إعلانات مقترحة من مناطق ثانية — توقف")
                     break
                 prev_ids = ids
                 seen_now |= ids
