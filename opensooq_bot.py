@@ -23,6 +23,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -107,14 +108,17 @@ BUSINESS_BADGE = "نشاط تجاري موثق"
 VERIFIED_USER_BADGE = "مستخدم موثق"
 
 STATE_FILE = Path(os.environ.get("STATE_FILE", "seen.json"))
-WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+WEBHOOK_ENV_NAMES = ["DISCORD_WEBHOOK_URL", "DISCORD_WEBHOOK_URL_OPENSOOQ", "DISCORD_WEBHOOK",
+                     "WEBHOOK_URL", "DISCORD_URL", "WEBHOOK", "OPENSOOQ_WEBHOOK"]
+WEBHOOK = next((os.environ[n].strip() for n in WEBHOOK_ENV_NAMES if os.environ.get(n, "").strip()), "")
 # قناة التجاري والأراضي (اختيارية — بدونها يرسل لنفس القناة)
-WEBHOOK_COMMERCIAL = os.environ.get("DISCORD_WEBHOOK_URL_COMMERCIAL", "").strip() or WEBHOOK
+WEBHOOK_COMMERCIAL = (os.environ.get("DISCORD_WEBHOOK_URL_COMMERCIAL", "").strip()
+                      or os.environ.get("DISCORD_WEBHOOK_URL_OPENSOOQ_COMMERCIAL", "").strip() or WEBHOOK)
 KEYWORD_FILTER = os.environ.get("KEYWORD_FILTER", "1") != "0"
 CHECK_DETAILS = os.environ.get("CHECK_DETAILS", "1") != "0"
 MAX_PAGES_BACKFILL = int(os.environ.get("MAX_PAGES_BACKFILL", "120"))
 MAX_PAGES_INCREMENTAL = int(os.environ.get("MAX_PAGES_INCREMENTAL", "5"))
-REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "1.5"))
+REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "1.0"))
 
 HEADERS = {
     "User-Agent": (
@@ -472,18 +476,236 @@ def notify(listings: list[Listing], dry: bool) -> list[int]:
     return sent
 
 
-# ---------------------------------------------------------------- الحالة والمخزون
+# ---------------------------------------------------------------- الإكسل
 
-INVENTORY_FILE = Path(os.environ.get("INVENTORY_FILE", "listings.json"))
+def _openpyxl():
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError:
+        import subprocess
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openpyxl"], check=False)
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    return openpyxl.Workbook, Alignment, Border, Font, PatternFill, Side, get_column_letter
+
+
+FONT = "Arial"
+XL: dict = {}
+
+
+def _init_xl():
+    global Workbook, Alignment, Border, Font, PatternFill, Side, get_column_letter
+    global HEAD_FILL, HOT_FILL, ZEBRA_FILL, BORDER
+    Workbook, Alignment, Border, Font, PatternFill, Side, get_column_letter = _openpyxl()
+    HEAD_FILL = PatternFill("solid", start_color="1F3864")
+    HOT_FILL = PatternFill("solid", start_color="FFF2CC")   # فلل/بيوت في المناطق الأولى
+    ZEBRA_FILL = PatternFill("solid", start_color="F2F2F2")
+    thin = Side(style="thin", color="D9D9D9")
+    BORDER = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+TYPES = ["فلل وقصور", "بيوت ومنازل", "شقق", "مكاتب", "عمارة سكنية"]   # تُعد من عمود النوع
+GROUPS = ["تجاري آخر", "أراضي"]                                           # تُعد من عمود القسم
+
+# (العنوان، المفتاح، العرض)
+COLUMNS = [
+    ("#", "rank", 5),
+    ("القسم", "group", 8),
+    ("النوع", "type", 15),
+    ("المنطقة", "area", 15),
+    ("المدينة", "city", 9),
+    ("السعر (ر.ع)", "price_num", 11),
+    ("المدة", "period", 7),
+    ("الغرف", "rooms", 12),
+    ("المساحة م²", "size", 10),
+    ("الأثاث", "furnished", 12),
+    ("استخدام الأرض", "land_use", 11),
+    ("العنوان", "title", 55),
+    ("المعلن", "seller_name", 18),
+    ("الهاتف", "phone_mask", 11),
+    ("النشر في الموقع", "posted", 14),
+    ("أول رصد", "first_seen", 11),
+    ("رقم الإعلان", "id", 12),
+    ("استثمار", "invest", 8),
+    ("الرابط", "url", 8),
+]
+
+
+def _sheet(wb, title: str, rows: list[dict], hot) -> None:
+    ws = wb.create_sheet(title)
+    ws.sheet_view.rightToLeft = True
+    for c, (head, _, width) in enumerate(COLUMNS, 1):
+        cell = ws.cell(row=1, column=c, value=head)
+        cell.font = Font(name=FONT, bold=True, color="FFFFFF")
+        cell.fill = HEAD_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = BORDER
+        ws.column_dimensions[get_column_letter(c)].width = width
+    ws.row_dimensions[1].height = 28
+
+    for r, rec in enumerate(rows, 2):
+        fill = HOT_FILL if hot(rec) else (ZEBRA_FILL if r % 2 else None)
+        for c, (_, key, _) in enumerate(COLUMNS, 1):
+            if key == "rank":
+                val = r - 1
+            elif key == "url":
+                val = "فتح"
+            elif key == "first_seen":
+                val = datetime.strptime(rec["first_seen"], "%Y-%m-%d") if rec.get("first_seen") else None
+            else:
+                val = rec.get(key)
+                if val in ("", None):
+                    val = None
+            cell = ws.cell(row=r, column=c, value=val)
+            cell.font = Font(name=FONT, size=10)
+            cell.border = BORDER
+            cell.alignment = Alignment(vertical="center", wrap_text=(key == "title"))
+            if fill:
+                cell.fill = fill
+            if key == "price_num":
+                cell.number_format = "#,##0"
+            elif key == "first_seen":
+                cell.number_format = "yyyy-mm-dd"
+            elif key == "id":
+                cell.number_format = "0"
+            elif key == "url":
+                cell.hyperlink = rec["url"]
+                cell.font = Font(name=FONT, size=10, color="0563C1", underline="single")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    last = max(len(rows) + 1, 2)
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS))}{last}"
+    ws.freeze_panes = "A2"
+
+
+def _summary(wb, areas: list[str], today: str) -> None:
+    ws = wb.active
+    ws.title = "الملخص"
+    ws.sheet_view.rightToLeft = True
+    ws["A1"] = "إعلانات الإيجار من الملاك — السوق المفتوح"
+    ws["A1"].font = Font(name=FONT, bold=True, size=14)
+    ws["A2"] = f"تاريخ التقرير: {today}  •  مسقط (بدون قريات) + بركاء  •  سكني وتجاري وأراضي  •  شهري وسنوي فقط"
+    ws["A2"].font = Font(name=FONT, size=10, color="595959")
+
+    head = ["المنطقة"] + TYPES + GROUPS + ["استثمار", "المجموع", "جديد اليوم"]
+    hr = 4
+    for c, h in enumerate(head, 1):
+        cell = ws.cell(row=hr, column=c, value=h)
+        cell.font = Font(name=FONT, bold=True, color="FFFFFF")
+        cell.fill = HEAD_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = BORDER
+
+    # أعمدة ورقة "الكل": B=القسم  C=النوع  D=المنطقة  الاستثمار=عمود inv
+    inv = get_column_letter([k for _, k, _ in COLUMNS].index("invest") + 1)
+    n = len(TYPES) + len(GROUPS)
+    for i, area in enumerate(areas):
+        r = hr + 1 + i
+        ws.cell(row=r, column=1, value=area)
+        for j, t in enumerate(TYPES):
+            col = get_column_letter(2 + j)
+            ws.cell(row=r, column=2 + j,
+                    value=f"=COUNTIFS('الكل'!$D:$D,$A{r},'الكل'!$C:$C,{col}${hr})")
+        c = 2 + len(TYPES)   # تجاري آخر = كل التجاري ناقص المكاتب
+        ws.cell(row=r, column=c,
+                value=f"=COUNTIFS('الكل'!$D:$D,$A{r},'الكل'!$B:$B,\"تجاري\")"
+                      f"-COUNTIFS('الكل'!$D:$D,$A{r},'الكل'!$C:$C,\"مكاتب\")")
+        ws.cell(row=r, column=c + 1,
+                value=f"=COUNTIFS('الكل'!$D:$D,$A{r},'الكل'!$B:$B,\"أراضي\")")
+        ws.cell(row=r, column=2 + n,
+                value=f"=COUNTIFS('الكل'!$D:$D,$A{r},'الكل'!${inv}:${inv},\"نعم\")")
+        ws.cell(row=r, column=3 + n, value=f"=SUM(B{r}:{get_column_letter(1 + n)}{r})")
+        ws.cell(row=r, column=4 + n, value=f"=COUNTIFS('جديد اليوم'!$D:$D,$A{r})")
+        for c in range(1, len(head) + 1):
+            cell = ws.cell(row=r, column=c)
+            cell.font = Font(name=FONT, size=10, bold=(c == 1))
+            cell.border = BORDER
+            cell.alignment = Alignment(horizontal="center" if c > 1 else "right")
+            if i < 5:
+                cell.fill = HOT_FILL
+
+    tr = hr + 1 + len(areas)
+    ws.cell(row=tr, column=1, value="المجموع")
+    for c in range(2, len(head) + 1):
+        col = get_column_letter(c)
+        ws.cell(row=tr, column=c, value=f"=SUM({col}{hr + 1}:{col}{tr - 1})")
+    for c in range(1, len(head) + 1):
+        cell = ws.cell(row=tr, column=c)
+        cell.font = Font(name=FONT, bold=True)
+        cell.fill = PatternFill("solid", start_color="D9E1F2")
+        cell.border = BORDER
+        cell.alignment = Alignment(horizontal="center" if c > 1 else "right")
+
+    note = tr + 2
+    ws.cell(row=note, column=1, value="ملاحظات:").font = Font(name=FONT, bold=True, size=10)
+    notes = [
+        "الترتيب: فلل ← بيوت ← شقق ← مكاتب ← الباقي (عمارات، تجاري، أراضي). وداخل كل نوع: بركاء ← السيب ← المعبيلة ← الحيل ← الموالح ← العذيبة ← الخوض ← غلا ← القرم ← الخوير ← بوشر ← الباقي.",
+        "عمود استثمار = الإعلانات التي تذكر الاستثمار في العنوان أو الوصف (من أي قسم)، ومحسوبة أيضاً ضمن نوعها.",
+        "الصفوف المظللة بالأصفر = فلل وبيوت في أول 5 مناطق (بركاء، السيب، المعبيلة، الحيل، الموالح).",
+        "مستبعد: مكاتب (نشاط تجاري موثق / حساب متجر / كلمات عمولة ووسيط)، الإيجار اليومي والأسبوعي، إعلانات مطلوب، قريات.",
+        "الهاتف يظهر جزئياً كما يعرضه الموقع — الرقم الكامل من رابط الإعلان.",
+        "السعر كما كتبه المعلن في الموقع.",
+    ]
+    for k, t in enumerate(notes, 1):
+        ws.cell(row=note + k, column=1, value=t).font = Font(name=FONT, size=9, color="595959")
+
+    ws.column_dimensions["A"].width = 22
+    for c in range(2, len(head) + 1):
+        ws.column_dimensions[get_column_letter(c)].width = 13
+    ws.freeze_panes = f"A{hr + 1}"
+
+
+def build_workbook(records: list[dict], path: Path, today: str,
+                   area_priority: list[str], hot) -> Path:
+    """records مرتبة مسبقاً بالأولوية."""
+    _init_xl()
+    wb = Workbook()
+    new_today = [r for r in records if r.get("first_seen") == today]
+
+    counts: dict[str, int] = {}
+    for r in records:
+        counts[r.get("area") or "غير محدد"] = counts.get(r.get("area") or "غير محدد", 0) + 1
+    areas = [a for a in area_priority if a in counts]
+    areas += sorted((a for a in counts if a not in area_priority), key=lambda a: -counts[a])
+
+    _summary(wb, areas, today)
+    _sheet(wb, "الكل", records, hot)
+    _sheet(wb, "فلل وبيوت", [r for r in records if r.get("type") in ("فلل وقصور", "بيوت ومنازل")], hot)
+    _sheet(wb, "شقق", [r for r in records if r.get("type") == "شقق"], hot)
+    _sheet(wb, "مكاتب", [r for r in records if r.get("type") == "مكاتب"], hot)
+    _sheet(wb, "عمارات", [r for r in records if r.get("type") == "عمارة سكنية"], hot)
+    _sheet(wb, "تجاري آخر", [r for r in records if r.get("group") == "تجاري" and r.get("type") != "مكاتب"], hot)
+    _sheet(wb, "أراضي", [r for r in records if r.get("group") == "أراضي"], hot)
+    _sheet(wb, "استثمار", [r for r in records if r.get("invest")], hot)
+    _sheet(wb, "جديد اليوم", new_today, hot)
+    for ws in wb.worksheets:
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.print_title_rows = "1:1" if ws.title != "الملخص" else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+    return path
+
+# ---------------------------------------------------------------- الحالة (كلها داخل seen.json)
+
 EXCEL_FILE = Path(os.environ.get("EXCEL_FILE", "reports/opensooq_rentals.xlsx"))
 BACKFILL_TO_DISCORD = os.environ.get("BACKFILL_TO_DISCORD", "0") == "1"
-ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "2"))     # يعتبر الإعلان نشطاً إذا ظهر خلال آخر يومين
+ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "2"))     # الإعلان نشط إذا ظهر خلال آخر يومين
 FORGET_DAYS = int(os.environ.get("FORGET_DAYS", "30"))    # يحذف من المخزون بعد شهر من اختفائه
+REPORT_HOUR = int(os.environ.get("REPORT_HOUR", "21"))    # التقرير اليومي بعد 9 مساءً بتوقيت مسقط
+TIME_BUDGET = int(os.environ.get("TIME_BUDGET", "480"))   # ثواني فحص الإعلانات في كل تشغيل (السحب الأول يتوزع على عدة تشغيلات)
+
+
+def now_muscat():
+    from datetime import datetime, timezone, timedelta
+    return datetime.now(timezone.utc) + timedelta(hours=4)
 
 
 def today_muscat() -> str:
-    from datetime import datetime, timezone, timedelta
-    return (datetime.now(timezone.utc) + timedelta(hours=4)).strftime("%Y-%m-%d")
+    return now_muscat().strftime("%Y-%m-%d")
 
 
 def days_between(a: str, b: str) -> int:
@@ -491,41 +713,33 @@ def days_between(a: str, b: str) -> int:
     return (date.fromisoformat(b) - date.fromisoformat(a)).days
 
 
+def fresh_state() -> dict:
+    return {"version": 2, "initialized": False, "seen": set(), "rejected": set(), "short_links": {},
+            "inventory": {}, "pending": [], "backfill_active": False, "last_report": ""}
+
+
 def load_state() -> dict:
     if STATE_FILE.exists():
         try:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            data["seen"] = set(data.get("seen", []))
-            data["rejected"] = set(data.get("rejected", []))
-            data.setdefault("short_links", {})
-            return data
+            if isinstance(data, dict) and data.get("version") == 2:
+                st = fresh_state()
+                st.update(data)
+                st["seen"] = set(data.get("seen", []))
+                st["rejected"] = set(data.get("rejected", []))
+                return st
+            print("ملف seen.json من البوت القديم — سيبدأ من الصفر")
         except Exception as e:
-            print(f"! ملف الحالة تالف ({e}) — سيبدأ من جديد")
-    return {"seen": set(), "rejected": set(), "initialized": False}
+            print(f"! ملف الحالة غير مقروء ({e}) — سيبدأ من الصفر")
+    return fresh_state()
 
 
 def save_state(st: dict) -> None:
-    out = {
-        "initialized": True,
-        "seen": sorted(st["seen"]),
-        "rejected": sorted(st["rejected"])[-20000:],
-        "short_links": st.get("short_links", {}),
-        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    out = dict(st)
+    out["seen"] = sorted(st["seen"])
+    out["rejected"] = sorted(st["rejected"])[-20000:]
+    out["updated"] = now_muscat().strftime("%Y-%m-%d %H:%M")
     STATE_FILE.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-
-
-def load_inventory() -> dict[str, dict]:
-    if INVENTORY_FILE.exists():
-        try:
-            return json.loads(INVENTORY_FILE.read_text(encoding="utf-8"))
-        except Exception as e:
-            print(f"! ملف المخزون تالف ({e})")
-    return {}
-
-
-def save_inventory(inv: dict[str, dict]) -> None:
-    INVENTORY_FILE.write_text(json.dumps(inv, ensure_ascii=False, indent=0), encoding="utf-8")
 
 
 def type_label(category: str, group: str = "") -> str:
@@ -584,10 +798,10 @@ def is_hot(rec: dict) -> bool:
     return type_rank(L) <= 1 and area_rank(L) < 5
 
 
-def make_excel(inv: dict[str, dict], today: str) -> Path:
-    from excel_report import build_workbook
+def make_excel(inv: dict, today: str) -> tuple[Path, int, int]:
     active = [r for r in inv.values() if days_between(r.get("last_seen", today), today) < ACTIVE_DAYS]
-    return build_workbook(sorted_records(active), EXCEL_FILE, today, AREA_PRIORITY, is_hot)
+    path = build_workbook(sorted_records(active), EXCEL_FILE, today, AREA_PRIORITY, is_hot)
+    return path, len(active), sum(1 for r in active if r.get("first_seen") == today)
 
 
 def send_file(path: Path, message: str, dry: bool) -> bool:
@@ -652,13 +866,27 @@ def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | N
     return found, seen_now
 
 
+def to_pending(L: Listing, city: str, hood: str | None) -> dict:
+    d = asdict(L)
+    d["_city"], d["_hood"] = city, hood
+    return d
+
+
+def from_pending(d: dict) -> tuple[Listing, str, str | None]:
+    d = dict(d)
+    city, hood = d.pop("_city"), d.pop("_hood")
+    known = set(Listing.__dataclass_fields__)
+    return Listing(**{k: v for k, v in d.items() if k in known}), city, hood
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="اطبع بدل الإرسال لديسكورد")
-    ap.add_argument("--backfill", action="store_true", help="اسحب كل الإعلانات الموجودة من الصفر")
-    ap.add_argument("--report", action="store_true", help="تحديث كامل + إرسال ملف الإكسل")
+    ap.add_argument("--backfill", action="store_true", help="ابدأ من الصفر: اسحب كل الإعلانات")
+    ap.add_argument("--report", action="store_true", help="أرسل ملف الإكسل الآن")
+    ap.add_argument("--debug", action="store_true", help="(للتوافق مع الـ workflow القديم)")
     ap.add_argument("--parse-file", help="اختبار التحليل على ملف HTML محفوظ")
-    args = ap.parse_args()
+    args, _unknown = ap.parse_known_args()
 
     if args.parse_file:
         cards = parse_cards(Path(args.parse_file).read_text(encoding="utf-8"))
@@ -667,24 +895,31 @@ def main() -> int:
             print(json.dumps({**asdict(c), "reject": why}, ensure_ascii=False))
         return 0
 
+    started = time.time()
     st = load_state()
-    inv = load_inventory()
     today = today_muscat()
-    backfill = args.backfill or os.environ.get("BACKFILL") == "1" or not st.get("initialized")
-    report = backfill or args.report or os.environ.get("REPORT") == "1"
-    full = backfill or report
-    mode = "سحب كامل من الصفر" if backfill else ("تحديث يومي + إكسل" if report else "الجديد فقط")
-    print(f"الوضع: {mode} | التاريخ: {today}")
     dry = args.dry_run or not WEBHOOK
     if not WEBHOOK and not args.dry_run:
-        print("! DISCORD_WEBHOOK_URL غير موجود — سأطبع فقط")
+        names = [k for k in os.environ if "WEBHOOK" in k.upper() or "DISCORD" in k.upper()]
+        print(f"! ما لقيت رابط ديسكورد. أسماء متاحة: {names or 'لا شيء'} — سأطبع فقط")
 
-    if backfill:
-        st["seen"], st["rejected"], inv = set(), set(), {}
+    first = args.backfill or os.environ.get("BACKFILL") == "1" or not st["initialized"]
+    if first:
+        st = fresh_state()
+        st["backfill_active"] = True
+    report_due = (args.report or os.environ.get("REPORT") == "1"
+                  or (now_muscat().hour >= REPORT_HOUR and st["last_report"] != today))
+    full = first or (report_due and not st["backfill_active"])
+    mode = ("سحب كامل من الصفر" if first else
+            "إكمال السحب الأول" if st["backfill_active"] else
+            "تحديث يومي + إكسل" if full else "الجديد فقط")
+    print(f"الوضع: {mode} | {now_muscat():%Y-%m-%d %H:%M} مسقط | بانتظار الفحص: {len(st['pending'])}")
 
     already, fatima_phones = load_already_sent(st)
     st["seen"] |= already
-    known = st["seen"] | st["rejected"]
+    inv: dict = st["inventory"]
+    pending_ids = {d["id"] for d in st["pending"]}
+    known = st["seen"] | st["rejected"] | pending_ids | {int(k) for k in inv}
     found, seen_now = crawl(full, known)
     if CRAWL_STATS["cards"] == 0:
         dump = Path("debug") / "last_page.html"
@@ -693,68 +928,92 @@ def main() -> int:
         print(f"! ما قدرت أقرأ أي إعلان من {CRAWL_STATS['pages']} صفحة — "
               f"الموقع حجب الطلب أو تغير شكل الصفحة. حفظت آخر صفحة في {dump}")
         return 2
+    st["initialized"] = True
 
-    # الإعلانات القديمة التي ما زالت موجودة في الموقع
-    for lid in seen_now:
-        if str(lid) in inv:
-            inv[str(lid)]["last_seen"] = today
+    if full:  # الإعلانات القديمة التي ما زالت موجودة في الموقع
+        for lid in seen_now:
+            if str(lid) in inv:
+                inv[str(lid)]["last_seen"] = today
 
-    # إزالة التكرار (نفس الإعلان قد يظهر في أكثر من قسم)
+    # إزالة التكرار (نفس الإعلان قد يظهر في أكثر من قسم) + فلترة سريعة، والباقي للطابور
     uniq: dict[int, tuple[Listing, str, str | None]] = {}
     for item in found:
         L, city, hood = item
         cur = uniq.get(L.id)
         if cur is None or (not location_ok(*cur) and location_ok(L, city, hood)):
             uniq[L.id] = item
-
-    matched: list[Listing] = []
     stats: dict[str, int] = {}
+
+    def reject(lid: int, why: str):
+        if not why.startswith("خارج النطاق"):
+            st["rejected"].add(lid)
+        key = why.split(":")[0].split("(")[0].strip()
+        stats[key] = stats.get(key, 0) + 1
+
     for lid, (L, city, hood) in uniq.items():
         why = basic_reject(L, city, hood)
-        if not why and CHECK_DETAILS:
+        if why:
+            reject(lid, why)
+        else:
+            st["pending"].append(to_pending(L, city, hood))
+
+    # فحص صفحة كل إعلان (الأهم أولاً) ضمن وقت محدد — الباقي يكمل في التشغيل الجاي
+    queue = sorted((from_pending(d) for d in st["pending"]), key=lambda t: priority_key(t[0]))
+    matched: list[Listing] = []
+    done = 0
+    for L, city, hood in queue:
+        if time.time() - started > TIME_BUDGET:
+            break
+        if CHECK_DETAILS:
             enrich_from_details(L)
             time.sleep(REQUEST_DELAY)
-            why = detail_reject(L)
+        why = detail_reject(L) if CHECK_DETAILS else ""
+        done += 1
         if why:
-            if not why.startswith("خارج النطاق"):
-                st["rejected"].add(lid)
-            key = why.split(":")[0].split("(")[0].strip()
-            stats[key] = stats.get(key, 0) + 1
-        else:
-            L.invest = bool(INVEST_RE.search(f"{L.title} {L.description}"))
-            L.fatima_phone = bool(L.phone_mask) and phone_matches(L.phone_mask, fatima_phones)
-            matched.append(L)
-            inv[str(lid)] = to_record(L, today)
+            reject(L.id, why)
+            continue
+        L.invest = bool(INVEST_RE.search(f"{L.title} {L.description}"))
+        L.fatima_phone = bool(L.phone_mask) and phone_matches(L.phone_mask, fatima_phones)
+        matched.append(L)
+        rec = to_record(L, today)
+        if str(L.id) in inv:
+            rec["first_seen"] = inv[str(L.id)].get("first_seen", today)
+        inv[str(L.id)] = rec
+    done_ids = {L.id for L, _, _ in queue[:done]}
+    st["pending"] = [d for d in st["pending"] if d["id"] not in done_ids]
 
     matched.sort(key=priority_key)
-    print(f"\nمطابق جديد: {len(matched)} | مرفوض: {sum(stats.values())} | المخزون: {len(inv)}")
+    print(f"\nمطابق جديد: {len(matched)} | مرفوض: {sum(stats.values())} | "
+          f"المخزون: {len(inv)} | باقي للفحص: {len(st['pending'])}")
     for k, v in sorted(stats.items(), key=lambda x: -x[1]):
         print(f"  - {k}: {v}")
 
-    # ديسكورد: رسائل للجديد (في السحب الأول: الإكسل فقط بدل مئات الرسائل)
-    if matched and (not backfill or BACKFILL_TO_DISCORD):
+    # ديسكورد: رسائل للجديد (أثناء السحب الأول: لا رسائل، الإكسل يكفي)
+    if matched and (not st["backfill_active"] or BACKFILL_TO_DISCORD):
         sent = notify(matched, dry)
     else:
         sent = [L.id for L in matched]
     st["seen"].update(sent)
 
-    # تنظيف المخزون من الإعلانات المختفية منذ مدة
     for k in [k for k, r in inv.items() if days_between(r.get("last_seen", today), today) > FORGET_DAYS]:
         inv.pop(k)
 
-    if report:
-        path = make_excel(inv, today)
-        active = sum(1 for r in inv.values() if days_between(r["last_seen"], today) < ACTIVE_DAYS)
-        new_today = sum(1 for r in inv.values() if r.get("first_seen") == today)
-        title = "📊 كل إعلانات الإيجار من الملاك (السحب الأول)" if backfill else "📊 التقرير اليومي"
+    # الإكسل: عند انتهاء السحب الأول، ومرة كل يوم بعد 9 مساءً
+    finished_backfill = st["backfill_active"] and not st["pending"]
+    if finished_backfill or (report_due and not st["backfill_active"]):
+        path, active, new_today = make_excel(inv, today)
+        title = "📊 كل إعلانات الإيجار من الملاك (السحب الأول)" if finished_backfill else "📊 التقرير اليومي"
         msg = f"{title} — {today}\nإعلانات نشطة: {active} • جديد اليوم: {new_today}"
-        send_file(path, msg, dry)
+        if send_file(path, msg, dry) and not finished_backfill:
+            st["last_report"] = today   # ملف السحب الأول لا يلغي تقرير 9 مساءً
+        st["backfill_active"] = False
         print(f"إكسل: {path} ({active} إعلان)")
+    elif st["backfill_active"]:
+        print(f"السحب الأول مستمر — باقي {len(st['pending'])} إعلان للفحص في التشغيلات الجاية")
 
     if not dry:
         save_state(st)
-        save_inventory(inv)
-    print(f"تم. رسائل مرسلة: {0 if backfill and not BACKFILL_TO_DISCORD else len(sent)}")
+    print(f"تم في {int(time.time() - started)} ثانية.")
     return 0
 
 
