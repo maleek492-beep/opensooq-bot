@@ -1025,11 +1025,13 @@ def main() -> int:
     for k, v in sorted(stats.items(), key=lambda x: -x[1]):
         print(f"  - {k}: {v}")
 
-    # ديسكورد: رسائل للجديد (أثناء السحب الأول: لا رسائل، الإكسل يكفي)
-    if matched and (not st["backfill_active"] or BACKFILL_TO_DISCORD):
-        sent = notify(matched, dry)
+    # ديسكورد: الجديد يرسل فوراً. أثناء السحب الأول: الفلل والبيوت ترسل فوراً، والباقي في الإكسل
+    if st["backfill_active"] and not BACKFILL_TO_DISCORD:
+        now = [L for L in matched if type_rank(L) <= 1]
+        sent = notify(now, dry) if now else []
+        sent += [L.id for L in matched if type_rank(L) > 1]
     else:
-        sent = [L.id for L in matched]
+        sent = notify(matched, dry) if matched else []
     st["seen"].update(sent)
 
     for k in [k for k, r in inv.items() if days_between(r.get("last_seen", today), today) > FORGET_DAYS]:
