@@ -30,6 +30,11 @@ from urllib.parse import quote, unquote
 import requests
 from bs4 import BeautifulSoup
 
+try:  # يطبع سطر بسطر في GitHub Actions (حتى لو انقطع التشغيل يظهر السجل)
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 # ---------------------------------------------------------------- الإعدادات
 
 BASE = "https://om.opensooq.com"
@@ -113,7 +118,7 @@ KEYWORD_FILTER = os.environ.get("KEYWORD_FILTER", "1") != "0"
 CHECK_DETAILS = os.environ.get("CHECK_DETAILS", "1") != "0"
 MAX_PAGES_BACKFILL = int(os.environ.get("MAX_PAGES_BACKFILL", "120"))
 MAX_PAGES_INCREMENTAL = int(os.environ.get("MAX_PAGES_INCREMENTAL", "5"))
-REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "1.0"))
+REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "2.0"))   # أبطأ = أخف على الموقع
 
 HEADERS = {
     "User-Agent": (
@@ -168,7 +173,24 @@ session = requests.Session()
 session.headers.update(HEADERS)
 
 
-def fetch(url: str, tries: int = 3) -> str | None:
+# ---- إذا الموقع حجب البوت: نوقف ونحترم الحجب، ونحاول بعد ساعات ----
+BLOCK_CODES = {202, 403, 429, 503}
+BLOCK_HOURS = int(os.environ.get("BLOCK_HOURS", "6"))
+CRAWL_STATS = {"pages": 0, "cards": 0, "last_html": "", "attempts": 0}
+
+
+class Blocked(Exception):
+    pass
+
+
+def _log_block(r) -> None:
+    hdr = {k: v for k, v in r.headers.items() if k.lower() in ("server", "x-amzn-waf-action", "cf-ray", "retry-after")}
+    print(f"  ⛔ الموقع رد بـ HTTP {r.status_code} {hdr} — حجب/فحص حماية للبوتات")
+    Path("debug").mkdir(exist_ok=True)
+    Path("debug/blocked_page.html").write_text(r.text or "", encoding="utf-8")
+
+
+def fetch(url: str, tries: int = 2) -> str | None:
     for attempt in range(1, tries + 1):
         try:
             r = session.get(url, timeout=30)
@@ -176,10 +198,13 @@ def fetch(url: str, tries: int = 3) -> str | None:
                 return r.text
             if r.status_code == 404:
                 return None
+            if r.status_code in BLOCK_CODES:
+                _log_block(r)
+                raise Blocked(r.status_code)   # ما نعيد المحاولة — نوقف التشغيل كله
             print(f"  ! HTTP {r.status_code} {unquote(url)} (محاولة {attempt})")
         except requests.RequestException as e:
             print(f"  ! خطأ شبكة {e} (محاولة {attempt})")
-        time.sleep(3 * attempt)
+        time.sleep(5 * attempt)
     return None
 
 
@@ -691,7 +716,8 @@ BACKFILL_TO_DISCORD = os.environ.get("BACKFILL_TO_DISCORD", "0") == "1"
 ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "2"))     # الإعلان نشط إذا ظهر خلال آخر يومين
 FORGET_DAYS = int(os.environ.get("FORGET_DAYS", "30"))    # يحذف من المخزون بعد شهر من اختفائه
 REPORT_HOUR = int(os.environ.get("REPORT_HOUR", "21"))    # التقرير اليومي بعد 9 مساءً بتوقيت مسقط
-TIME_BUDGET = int(os.environ.get("TIME_BUDGET", "480"))   # ثواني فحص الإعلانات في كل تشغيل (السحب الأول يتوزع على عدة تشغيلات)
+RUN_BUDGET = int(os.environ.get("RUN_BUDGET", "360"))     # أقصى مدة لكل تشغيل (ثواني) — يكمل الباقي في التشغيل الجاي
+TIME_BUDGET = RUN_BUDGET   # ثواني فحص الإعلانات في كل تشغيل (السحب الأول يتوزع على عدة تشغيلات)
 
 
 def now_muscat():
@@ -834,7 +860,6 @@ def send_file(path: Path, message: str, dry: bool) -> bool:
 
 # ---------------------------------------------------------------- التشغيل
 
-CRAWL_STATS = {"pages": 0, "cards": 0, "last_html": ""}
 
 
 PAGE_SIZE = 30
@@ -851,55 +876,71 @@ def result_count(html: str) -> int | None:
     return int(re.sub(r"[,٬]", "", m.group(1))) if m else None
 
 
-def crawl(full: bool, known: set[int]) -> tuple[list[tuple[Listing, str, str | None]], set[int]]:
-    """full=True: كل الصفحات (السحب الأول والتحديث اليومي). يرجع الجديد + كل الأرقام التي ظهرت."""
-    found: list[tuple[Listing, str, str | None]] = []
-    seen_now: set[int] = set()
-    max_pages = MAX_PAGES_BACKFILL if full else MAX_PAGES_INCREMENTAL
+def crawl_jobs() -> list[dict]:
+    """كل الأقسام × المناطق، بالأولوية: فلل، بيوت، شقق، مكاتب، الباقي — وبركاء قبل مسقط."""
+    jobs = []
     for city, hood in AREAS:
-        for cat in CATEGORIES:
-            label = f"{hood or city} / {cat}"
-            prev_ids: set[int] = set()
-            total: int | None = None
-            for page in range(1, max_pages + 1):
-                url = search_url(city, hood, cat, page)
-                html = fetch(url)
-                time.sleep(REQUEST_DELAY)
-                if not html:
-                    break
-                cards = parse_cards(html)
-                CRAWL_STATS["pages"] += 1
-                CRAWL_STATS["cards"] += len(cards)
-                CRAWL_STATS["last_html"] = html
-                if page == 1:
-                    total = result_count(html)
-                    if total == 0:
-                        print(f"  {label}: لا توجد إعلانات")
-                        break
-                # نأخذ النتائج الحقيقية فقط ونتجاهل "الإعلانات المقترحة"
-                if total is not None:
-                    cards = cards[:max(0, min(PAGE_SIZE, total - (page - 1) * PAGE_SIZE))]
-                else:
-                    cards = cards[:PAGE_SIZE]
-                ids = {c.id for c in cards}
-                if not cards or ids == prev_ids:
-                    break
-                if not any(location_ok(c, city, hood) for c in cards):
-                    print(f"  {label} ص{page}: كلها إعلانات مقترحة من مناطق ثانية — توقف")
-                    break
-                prev_ids = ids
-                seen_now |= ids
-                for c in cards:
-                    c.group = CATEGORIES[cat]
-                new_cards = [c for c in cards if c.id not in known]
-                found.extend((c, city, hood) for c in new_cards)
-                print(f"  {label} ص{page}: {len(cards)} إعلان، جديد {len(new_cards)}")
-                if not full and not new_cards:
-                    break
-                last_page = (page * PAGE_SIZE >= total) if total is not None else (len(cards) < PAGE_SIZE)
-                if last_page:
-                    break
-    return found, seen_now
+        for cat, group in CATEGORIES.items():
+            L = Listing(id=0, url="", category=cat.replace("-", " "), group=group,
+                        neighborhood=hood or "", location=hood or city)
+            jobs.append({"city": city, "hood": hood, "cat": cat, "page": 1, "total": None,
+                         "_rank": (type_rank(L), area_rank(L))})
+    jobs.sort(key=lambda j: j["_rank"])
+    for j in jobs:
+        j.pop("_rank")
+    return jobs
+
+
+def crawl_section(job: dict, known: set[int], deadline: float, full: bool,
+                  found: list, seen_now: set[int]) -> bool:
+    """يزحف قسم واحد من صفحة job['page']. يرجع True إذا خلص القسم."""
+    city, hood, cat = job["city"], job["hood"], job["cat"]
+    label = f"{hood or city} / {cat}"
+    max_pages = MAX_PAGES_BACKFILL if full else MAX_PAGES_INCREMENTAL
+    prev_ids: set[int] = set()
+    while job["page"] <= max_pages:
+        if time.time() > deadline:
+            return False
+        page = job["page"]
+        CRAWL_STATS["attempts"] += 1
+        html = fetch(search_url(city, hood, cat, page))
+        time.sleep(REQUEST_DELAY)
+        if not html:
+            return True
+        cards = parse_cards(html)
+        CRAWL_STATS["pages"] += 1
+        CRAWL_STATS["cards"] += len(cards)
+        CRAWL_STATS["last_html"] = html
+        if page == 1:
+            job["total"] = result_count(html)
+            if job["total"] == 0:
+                print(f"  {label}: لا توجد إعلانات")
+                return True
+        total = job["total"]
+        # نأخذ النتائج الحقيقية فقط ونتجاهل "الإعلانات المقترحة"
+        if total is not None:
+            cards = cards[:max(0, min(PAGE_SIZE, total - (page - 1) * PAGE_SIZE))]
+        else:
+            cards = cards[:PAGE_SIZE]
+        ids = {c.id for c in cards}
+        if not cards or ids == prev_ids:
+            return True
+        if not any(location_ok(c, city, hood) for c in cards):
+            print(f"  {label} ص{page}: كلها إعلانات مقترحة من مناطق ثانية — توقف")
+            return True
+        prev_ids = ids
+        seen_now |= ids
+        for c in cards:
+            c.group = CATEGORIES[cat]
+        new_cards = [c for c in cards if c.id not in known]
+        found.extend((c, city, hood) for c in new_cards)
+        print(f"  {label} ص{page}: {len(cards)} إعلان، جديد {len(new_cards)}")
+        job["page"] += 1
+        if not full and not new_cards:
+            return True
+        if (page * PAGE_SIZE >= total) if total is not None else (len(cards) < PAGE_SIZE):
+            return True
+    return True
 
 
 def to_pending(L: Listing, city: str, hood: str | None) -> dict:
@@ -932,46 +973,79 @@ def main() -> int:
         return 0
 
     started = time.time()
+    deadline = started + RUN_BUDGET
     st = load_state()
+    st.setdefault("crawl_queue", [])
+    st.setdefault("crawl_mode", "")
     today = today_muscat()
     dry = args.dry_run or not WEBHOOK
     if not WEBHOOK and not args.dry_run:
         names = [k for k in os.environ if "WEBHOOK" in k.upper() or "DISCORD" in k.upper()]
         print(f"! ما لقيت رابط ديسكورد. أسماء متاحة: {names or 'لا شيء'} — سأطبع فقط")
 
+    blocked_until = st.get("blocked_until", "")
+    if blocked_until and now_muscat().strftime("%Y-%m-%d %H:%M") < blocked_until:
+        print(f"⏸️ السوق المفتوح حاجب البوت — ما راح ألمس الموقع قبل {blocked_until} (مسقط).")
+        return 0
+
     first = args.backfill or os.environ.get("BACKFILL") == "1" or not st["initialized"]
     if first:
         st = fresh_state()
-        st["backfill_active"] = True
+        st.update(backfill_active=True, crawl_queue=crawl_jobs(), crawl_mode="backfill", initialized=True)
     report_due = (args.report or os.environ.get("REPORT") == "1"
                   or (now_muscat().hour >= REPORT_HOUR and st["last_report"] != today))
-    full = first or (report_due and not st["backfill_active"])
+    if report_due and not st["backfill_active"] and st["crawl_mode"] != "report":
+        st.update(crawl_queue=crawl_jobs(), crawl_mode="report")   # تحديث كامل للتقرير اليومي
+    full_mode = bool(st["crawl_queue"])
     mode = ("سحب كامل من الصفر" if first else
             "إكمال السحب الأول" if st["backfill_active"] else
-            "تحديث يومي + إكسل" if full else "الجديد فقط")
-    print(f"الوضع: {mode} | {now_muscat():%Y-%m-%d %H:%M} مسقط | بانتظار الفحص: {len(st['pending'])}")
+            "تحديث يومي + إكسل" if st["crawl_mode"] == "report" else "الجديد فقط")
+    print(f"الوضع: {mode} | {now_muscat():%Y-%m-%d %H:%M} مسقط | "
+          f"أقسام باقية: {len(st['crawl_queue'])} | بانتظار الفحص: {len(st['pending'])}")
 
     already, fatima_phones = load_already_sent(st)
     st["seen"] |= already
     inv: dict = st["inventory"]
     pending_ids = {d["id"] for d in st["pending"]}
     known = st["seen"] | st["rejected"] | pending_ids | {int(k) for k in inv}
-    found, seen_now = crawl(full, known)
-    if CRAWL_STATS["cards"] == 0:
+    found: list = []
+    seen_now: set[int] = set()
+    blocked = False
+
+    if full_mode:
+        # نصف وقت التشغيل للزحف، والباقي لفحص الإعلانات
+        crawl_deadline = started + RUN_BUDGET * 0.5
+        while st["crawl_queue"] and time.time() < crawl_deadline and not blocked:
+            job = st["crawl_queue"][0]
+            try:
+                if crawl_section(job, known, crawl_deadline, True, found, seen_now):
+                    st["crawl_queue"].pop(0)
+            except Blocked:
+                blocked = True
+        print(f"أقسام باقية للزحف: {len(st['crawl_queue'])}")
+    else:
+        for job in crawl_jobs():
+            if time.time() > started + RUN_BUDGET * 0.5 or blocked:
+                break
+            try:
+                crawl_section(job, known, started + RUN_BUDGET * 0.5, False, found, seen_now)
+            except Blocked:
+                blocked = True
+
+    if CRAWL_STATS["attempts"] and CRAWL_STATS["cards"] == 0 and not blocked:
         dump = Path("debug") / "last_page.html"
         dump.parent.mkdir(exist_ok=True)
         dump.write_text(CRAWL_STATS["last_html"] or "", encoding="utf-8")
-        print(f"! ما قدرت أقرأ أي إعلان من {CRAWL_STATS['pages']} صفحة — "
-              f"الموقع حجب الطلب أو تغير شكل الصفحة. حفظت آخر صفحة في {dump}")
+        print(f"! ما قدرت أقرأ أي إعلان — تغير شكل الصفحة غالباً. حفظت آخر صفحة في {dump}")
+        if not dry:
+            save_state(st)
         return 2
-    st["initialized"] = True
 
-    if full:  # الإعلانات القديمة التي ما زالت موجودة في الموقع
-        for lid in seen_now:
-            if str(lid) in inv:
-                inv[str(lid)]["last_seen"] = today
+    for lid in seen_now:  # الإعلانات القديمة التي ما زالت موجودة في الموقع
+        if str(lid) in inv:
+            inv[str(lid)]["last_seen"] = today
 
-    # إزالة التكرار (نفس الإعلان قد يظهر في أكثر من قسم) + فلترة سريعة، والباقي للطابور
+    # إزالة التكرار + فلترة سريعة، والباقي لطابور الفحص
     uniq: dict[int, tuple[Listing, str, str | None]] = {}
     for item in found:
         L, city, hood = item
@@ -993,16 +1067,19 @@ def main() -> int:
         else:
             st["pending"].append(to_pending(L, city, hood))
 
-    # فحص صفحة كل إعلان (الأهم أولاً) ضمن وقت محدد — الباقي يكمل في التشغيل الجاي
+    # فحص صفحة كل إعلان (الأهم أولاً) حتى نهاية وقت التشغيل
     queue = sorted((from_pending(d) for d in st["pending"]), key=lambda t: priority_key(t[0]))
     matched: list[Listing] = []
     done = 0
-    checking_started = time.time()
     for L, city, hood in queue:
-        if time.time() - checking_started > TIME_BUDGET:
+        if time.time() > deadline - 20 or blocked:
             break
         if CHECK_DETAILS:
-            enrich_from_details(L)
+            try:
+                enrich_from_details(L)
+            except Blocked:
+                blocked = True
+                break
             time.sleep(REQUEST_DELAY)
         why = detail_reject(L) if CHECK_DETAILS else ""
         done += 1
@@ -1025,7 +1102,7 @@ def main() -> int:
     for k, v in sorted(stats.items(), key=lambda x: -x[1]):
         print(f"  - {k}: {v}")
 
-    # ديسكورد: الجديد يرسل فوراً. أثناء السحب الأول: الفلل والبيوت ترسل فوراً، والباقي في الإكسل
+    # ديسكورد: الجديد يرسل فوراً. أثناء السحب الأول: الفلل والبيوت فوراً، والباقي في الإكسل
     if st["backfill_active"] and not BACKFILL_TO_DISCORD:
         now = [L for L in matched if type_rank(L) <= 1]
         sent = notify(now, dry) if now else []
@@ -1037,20 +1114,37 @@ def main() -> int:
     for k in [k for k, r in inv.items() if days_between(r.get("last_seen", today), today) > FORGET_DAYS]:
         inv.pop(k)
 
-    # الإكسل: عند انتهاء السحب الأول، ومرة كل يوم بعد 9 مساءً
-    finished_backfill = st["backfill_active"] and not st["pending"]
-    if finished_backfill or (report_due and not st["backfill_active"]):
+    if blocked:
+        from datetime import timedelta
+        until = (now_muscat() + timedelta(hours=BLOCK_HOURS)).strftime("%Y-%m-%d %H:%M")
+        st["blocked_until"] = until
+        print(f"⏸️ السوق المفتوح حجب البوت (فحص حماية). وقفت، وبحاول بعد {BLOCK_HOURS} ساعات ({until}).")
+        if st.get("block_notified") != today:
+            send_text(f"⏸️ السوق المفتوح حاجب البوت حالياً (فحص حماية ضد البوتات). "
+                      f"البوت وقف وما بيضغط على الموقع، وبيحاول مرة ثانية بعد {BLOCK_HOURS} ساعات.", dry)
+            st["block_notified"] = today
+        if not dry:
+            save_state(st)
+        return 0
+    st["blocked_until"] = ""
+
+    crawl_done = not st["crawl_queue"]
+    finished_backfill = st["backfill_active"] and crawl_done and not st["pending"]
+    finished_report = st["crawl_mode"] == "report" and crawl_done and not st["backfill_active"]
+    if finished_backfill or finished_report:
         path, active, new_today = make_excel(inv, today)
         title = "📊 كل إعلانات الإيجار من الملاك (السحب الأول)" if finished_backfill else "📊 التقرير اليومي"
         msg = f"{title} — {today}\nإعلانات نشطة: {active} • جديد اليوم: {new_today}"
-        if send_file(path, msg, dry) and not finished_backfill:
+        if send_file(path, msg, dry) and finished_report:
             st["last_report"] = today   # ملف السحب الأول لا يلغي تقرير 9 مساءً
         st["backfill_active"] = False
+        st["crawl_mode"] = ""
         print(f"إكسل: {path} ({active} إعلان)")
     elif st["backfill_active"]:
-        print(f"السحب الأول مستمر — باقي {len(st['pending'])} إعلان للفحص في التشغيلات الجاية")
-        send_text(f"⏳ السحب الأول شغال — مطابق حتى الآن: {len(inv)} إعلان من الملاك • "
-                  f"باقي للفحص: {len(st['pending'])}. ملف الإكسل يوصل لما يخلص.", dry)
+        print(f"السحب الأول مستمر — أقسام باقية {len(st['crawl_queue'])}، إعلانات باقية للفحص {len(st['pending'])}")
+        send_text(f"⏳ السحب الأول شغال — لقيت حتى الآن {len(inv)} إعلان من الملاك • "
+                  f"باقي {len(st['crawl_queue'])} قسم و{len(st['pending'])} إعلان للفحص. "
+                  f"الفلل والبيوت توصلك أول بأول، والباقي في الإكسل لما يخلص.", dry)
 
     if not dry:
         save_state(st)
